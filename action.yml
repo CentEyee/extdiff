@@ -1,0 +1,21 @@
+name: extdiff
+description: Fail when an extension build gains risky capabilities compared with an earlier version
+inputs:
+  old:
+    description: Baseline .vsix/.crx/directory, or ovsx:publisher.name for the latest published version
+    required: true
+  new:
+    description: Newly built .vsix/.crx/directory
+    required: true
+  fail-on:
+    description: Lowest verdict that fails the job (caution, review or never)
+    default: review
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        OLD: ${{ inputs.old }}
+        NEW: ${{ inputs.new }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: PYTHONPATH="$GITHUB_ACTION_PATH/src" python3 -m extdiff compare --fail-on "$FAIL_ON" -- "$OLD" "$NEW"
