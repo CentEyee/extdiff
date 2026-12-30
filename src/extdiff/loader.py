@@ -36,35 +36,54 @@ class Package:
         self._zip = None
         self._prefix = ""
         if self.path.is_dir():
-            names = set(os.listdir(self.path))
+            try:
+                names = set(os.listdir(self.path))
+            except OSError as exc:
+                raise LoadError(f"{path}: cannot read directory ({exc})") from exc
         elif self.path.is_file():
             try:
                 # zipfile locates the archive from its end, so the CRX header
                 # in front of the zip data needs no special handling.
                 self._zip = zipfile.ZipFile(self.path)
-            except (zipfile.BadZipFile, OSError) as exc:
+            except Exception as exc:  # malformed archives raise many different types
                 raise LoadError(f"{path}: not a readable .vsix/.crx/.zip ({exc})") from exc
-            names = set(self._zip.namelist())
-            if len(names) > MAX_ENTRIES:
+            entries = self._zip.namelist()
+            names = set(entries)
+            if len(entries) > MAX_ENTRIES:
                 raise LoadError(f"{path}: too many archive entries")
+            if len(entries) != len(names):
+                # Which copy an installer uses is ambiguous, so one could hide the other.
+                raise LoadError(f"{path}: archive contains duplicate file names")
             if "extension/package.json" in names:
                 self._prefix = "extension/"
                 names = {"package.json"}
         else:
             raise LoadError(f"{path}: no such file or directory")
 
+        # Either kind may ship an unrelated file with the other's manifest name.
         if "manifest.json" in names:
-            self.kind, manifest = "chrome", "manifest.json"
-        elif "package.json" in names:
-            self.kind, manifest = "vscode", "package.json"
-        else:
+            self.kind, self.manifest = "chrome", self._load_manifest("manifest.json")
+            if "manifest_version" in self.manifest or "package.json" not in names:
+                return
+        if "package.json" not in names:
             raise LoadError(f"{path}: no package.json or manifest.json found")
+        self.kind, self.manifest = "vscode", self._load_manifest("package.json")
+
+    def _load_manifest(self, name):
         try:
-            self.manifest = loads_lenient(self._read(manifest))
+            manifest = loads_lenient(self._read(name))
         except (ValueError, OSError, RecursionError) as exc:
-            raise LoadError(f"{path}: invalid {manifest} ({exc})") from exc
-        if not isinstance(self.manifest, dict):
-            raise LoadError(f"{path}: {manifest} is not a JSON object")
+            raise LoadError(f"{self.path}: invalid {name} ({exc})") from exc
+        if not isinstance(manifest, dict):
+            raise LoadError(f"{self.path}: {name} is not a JSON object")
+        return manifest
+
+    def read_json(self, name):
+        """Return an optional JSON object from the package, or {} if unusable."""
+        try:
+            return self._load_manifest(name)
+        except LoadError:
+            return {}
 
     def __enter__(self):
         return self
@@ -78,7 +97,7 @@ class Package:
             try:
                 with self._zip.open(self._prefix + name) as fh:
                     return fh.read(MAX_FILE + 1)
-            except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, KeyError) as exc:
+            except Exception as exc:  # zlib/lzma errors have no common base class
                 raise LoadError(f"{self.path}: cannot read {name} ({exc})") from exc
         with open(self.path / name, "rb") as fh:
             return fh.read(MAX_FILE + 1)
@@ -89,10 +108,10 @@ class Package:
         for name, reader in self._entries():
             try:
                 data = reader()
-            except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as exc:
-                raise LoadError(f"{self.path}: cannot read {name} ({exc})") from exc
+            except LoadError:
+                raise
             except Exception as exc:  # zlib/lzma errors have no common base class
-                raise LoadError(f"{self.path}: corrupt entry {name} ({exc})") from exc
+                raise LoadError(f"{self.path}: cannot read {name} ({exc})") from exc
             total += len(data)
             if total > MAX_TOTAL:
                 raise LoadError(f"{self.path}: unpacks to more than {MAX_TOTAL >> 30} GiB")
@@ -100,8 +119,6 @@ class Package:
 
     def _entries(self):
         if self._zip:
-            # infolist, not namelist: duplicate names are both real entries, and
-            # which one an installer uses is ambiguous, so analyse each of them.
             for info in sorted(self._zip.infolist(), key=lambda i: i.filename):
                 if info.is_dir() or not info.filename.startswith(self._prefix):
                     continue

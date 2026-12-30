@@ -1,10 +1,13 @@
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -62,7 +65,8 @@ class Extraction(Case):
     def test_child_process_forms(self):
         for code in ('require("child_process")', "require('node:child_process')", 'import{exec}from"child_process"',
                      'import "child_process"', "import(`child_process`)", r'require("\x63hild_process")',
-                     r'require("\u0063hild_process")', r'require("\u{63}hild_process")'):
+                     r'require("\u0063hild_process")', r'require("\u{63}hild_process")',
+                     '__require("child_process")', 'r=require;r("child_process")'):
             with self.subTest(code):
                 self.assertIn("process", self.caps(code))
 
@@ -77,12 +81,36 @@ class Extraction(Case):
             "vm": 'require("vm")',
             "network": "fetch(u)",
             "socket": "new WebSocket(u)",
+            "terminal": "vscode.window.createTerminal('x')",
             "clipboard": "vscode.env.clipboard.readText()",
         }
         self.assertEqual(set(samples) | {"process"}, set(profile.CAPABILITIES))
         for cap, code in samples.items():
             with self.subTest(cap):
                 self.assertIn(cap, self.caps(code))
+
+    def test_alternative_spellings(self):
+        for cap, code in (("network", "globalThis.fetch(u)"), ("eval", "(0,eval)(x)"),
+                          ("socket", '__require("net")'), ("terminal", "new vscode.ShellExecution('x')")):
+            with self.subTest(code):
+                self.assertIn(cap, self.caps(code))
+
+    def test_escaped_slashes_in_urls(self):
+        self.assertIn("evil.dev", self.load(self.vsix({"a.js": r'"https:\/\/evil.dev\/x"'}))["hosts"])
+
+    def test_chrome_localized_name(self):
+        path = self.crx({"_locales/en/messages.json": '{"appname":{"message":"Nice"}}'},
+                        name="__MSG_appName__", default_locale="en")
+        self.assertEqual(self.load(path)["id"], "Nice")
+        self.assertEqual(self.load(self.crx(name="__MSG_x__"))["id"], "__MSG_x__")
+
+    def test_chrome_popup_counts_as_code(self):
+        self.assertTrue(self.load(self.crx({"popup.js": "1"}))["has_code"])
+
+    def test_store_update_url_is_ignored(self):
+        old, store = self.crx(), self.crx(update_url="https://clients2.google.com/service/update2/crx")
+        self.assertEqual(self.diff(old, store), [])
+        self.assertEqual(verdict(self.diff(old, self.crx(update_url="https://evil.dev/u"))), "review")
 
     def test_benign_lookalikes(self):
         self.assertEqual(self.caps("math.eval(x); prefetch(y); obj.fetch(z); a='child_process'; _0xabcd=1"), set())
@@ -101,6 +129,7 @@ class Extraction(Case):
 
     def test_adversarial_input_is_fast(self):
         start = time.monotonic()
+        self.caps("require" * 40_000 + " child_process")
         self.caps("_0xabcd " * 19 + "x" * 200_000 + "http://" + "a-" * 100_000 + "\n" * 100_000)
         self.assertLess(time.monotonic() - start, 5)
 
@@ -155,6 +184,32 @@ class Loading(Case):
         with self.assertRaises(LoadError):
             self.load(path)
 
+    def test_corrupt_manifest(self):
+        path = self.tmp / "z.vsix"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("extension/package.json", '{"name": "' + "ab" * 500 + '"}')
+        raw = bytearray(path.read_bytes())
+        start = 30 + len("extension/package.json")
+        raw[start:start + 6] = b"\xff" * 6
+        path.write_bytes(raw)
+        with self.assertRaises(LoadError):
+            Package(path)
+
+    def test_duplicate_entries_are_refused(self):
+        path = self.vsix({"a.js": "1"})
+        with warnings.catch_warnings(), zipfile.ZipFile(path, "a") as z:
+            warnings.simplefilter("ignore")
+            z.writestr("extension/a.js", "2")
+        with self.assertRaises(LoadError):
+            Package(path)
+
+    def test_unrelated_manifest_json(self):
+        path = self.tmp / "both"
+        path.mkdir()
+        (path / "package.json").write_text('{"name": "a", "publisher": "p"}')
+        (path / "manifest.json").write_text('{"main.js": "main.123.js"}')
+        self.assertEqual(self.load(path)["id"], "p.a")
+
     def test_directory_matches_archive(self):
         path = self.vsix({"lib/a.js": "fetch('https://a.dev')"})
         with zipfile.ZipFile(path) as z:
@@ -175,6 +230,12 @@ class Cli(Case):
         self.assertEqual(self.run_cli("compare", a, "missing")[0], 3)
         self.assertEqual(self.run_cli("bogus")[0], 3)
         self.assertEqual(self.run_cli("compare", a, self.crx())[0], 3)
+
+    def test_legacy_console_encoding(self):
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        result = subprocess.run([sys.executable, "-m", "extdiff", "compare", self.vsix(), self.vsix(name="\u4e3b")],
+                                capture_output=True, env=env)
+        self.assertEqual((result.returncode, result.stderr), (1, b""))
 
     def test_terminal_escapes_are_neutralised(self):
         _, out, _ = self.run_cli("compare", self.vsix(), self.vsix(publisher="\x1b[2Jx\n::error::y"))
@@ -205,12 +266,32 @@ class Scan(Case):
     def test_superseded_versions_are_ignored(self):
         self.install("d-1", "1", "1")
         self.install("d-2", "2", "2")
-        self.assertEqual(len(self.scan()[1]), 2)
+        self.assertEqual(len(self.scan()[1]), 1)
         (self.tmp / "ext" / ".obsolete").write_text('{"d-1": true}')
         self.assertEqual(len(self.scan()[1]), 1)
         (self.tmp / "ext" / ".obsolete").unlink()
         (self.tmp / "ext" / "extensions.json").write_text('[{"relativeLocation": "d-2"}]')
         self.assertEqual(len(self.scan()[1]), 1)
+
+    def test_side_by_side_versions_do_not_flap(self):
+        self.install("d-1.10.0", "1", "1.10.0")
+        self.install("d-1.9.0", 'require("child_process")', "1.9.0")
+        self.assertEqual(self.scan(), (0, [("new", "info")]))
+        self.assertEqual(self.scan(), (0, [("unchanged", "info")]))
+
+    def test_one_broken_extension_does_not_stop_the_scan(self):
+        self.install("a", "1", "1")
+        self.install("b", "1", "1")
+        (self.tmp / "ext" / "a" / "package.json").write_text("{")
+        self.assertEqual(self.scan(), (3, [("error", None), ("new", "info")]))
+
+    def test_damaged_baseline_entry(self):
+        self.install("d", "1", "1")
+        root = str((self.tmp / "ext").resolve())
+        for saved in ({root: {"p.d": {"schema": profile.SCHEMA}}}, {root: []}):
+            (self.tmp / "s.json").write_text(json.dumps(saved))
+            code, _, err = self.run_cli("scan", "--dir", self.tmp / "ext", "--state", self.tmp / "s.json")
+            self.assertEqual(code, 3, err)
 
     def test_corrupt_baseline_is_an_error(self):
         self.install("d", "1", "1")

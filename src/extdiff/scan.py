@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
@@ -53,8 +54,11 @@ def load_state(path):
         return {}
     try:
         state = json.loads(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(state, dict):
-            raise ValueError("not a JSON object")
+        valid = isinstance(state, dict) and all(
+            isinstance(saved, dict) and all(isinstance(p, dict) for p in saved.values()) for saved in state.values()
+        )
+        if not valid:
+            raise ValueError("unexpected structure")
         return state
     except (OSError, ValueError) as exc:
         # Starting over silently would accept every change made so far.
@@ -91,6 +95,20 @@ def _profile_all(paths):
         return list(pool.map(_profile, paths))
 
 
+def _version_key(version):
+    return [int(n) for n in re.findall(r"\d+", version)[:8] if len(n) < 20]
+
+
+def _newest_only(paths, profiles):
+    """Drop older copies of an extension left beside the current one."""
+    newest = {}
+    for new, _ in profiles:
+        if new and (new["id"] not in newest or
+                    _version_key(new["version"]) > _version_key(newest[new["id"]]["version"])):
+            newest[new["id"]] = new
+    return [(p, new, error) for p, (new, error) in zip(paths, profiles) if error or newest[new["id"]] is new]
+
+
 def scan(roots, state, accept=False):
     """Compare installed extensions with `state`, updating it in place.
 
@@ -101,7 +119,7 @@ def scan(roots, state, accept=False):
     for root in roots:
         saved = state.setdefault(str(Path(root).resolve()), {})
         paths = installed(root)
-        for path, (new, error) in zip(paths, _profile_all(paths)):
+        for path, new, error in _newest_only(paths, _profile_all(paths)):
             if error:
                 results.append({"id": path.name, "status": "error", "error": error, "findings": []})
                 continue
@@ -112,8 +130,11 @@ def scan(roots, state, accept=False):
             elif old.get("schema") != profile.SCHEMA:
                 result["status"] = "rebaselined"
             else:
+                try:
+                    result["findings"] = compare(old, new)
+                except (KeyError, TypeError, AttributeError) as exc:
+                    raise LoadError(f"baseline entry for {new['id']} is damaged; delete the baseline to start over") from exc
                 result["old_version"] = old["version"]
-                result["findings"] = compare(old, new)
                 changed = result["findings"] or old["version"] != new["version"]
                 result["status"] = "changed" if changed else "unchanged"
             result["verdict"] = verdict(result["findings"])

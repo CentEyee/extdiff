@@ -1,5 +1,6 @@
 """Download published versions from the Open VSX registry (ovsx: specs)."""
 
+import http.client
 import json
 import re
 import urllib.error
@@ -45,6 +46,6 @@ def fetch(spec, directory):
                 out.write(chunk)
     except (KeyError, TypeError, ValueError) as exc:
         raise LoadError(f"{spec}: unexpected response from Open VSX") from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise LoadError(f"{spec}: download failed ({exc})") from exc
     return target

@@ -103,6 +103,7 @@ def cmd_scan(args):
             raise LoadError(f"{root}: not a directory")
     state_file = args.state or default_state_file()
     state = load_state(state_file)
+    first_run = not state
     results = scan(roots, state, args.accept)
     save_state(state_file, state)
     level = max((r.get("verdict", "info") for r in results), key=LEVELS.index, default="info")
@@ -117,6 +118,10 @@ def cmd_scan(args):
         if r["status"] == "changed":
             print_header(r["id"], r["old_version"], r["new_version"], r["verdict"], paint)
             print_findings(r["findings"], paint, args.all)
+        elif r["status"] == "new" and not first_run:
+            print(f"{clean(r['id'])}  {clean(r['new_version'])}  newly installed, added to the baseline")
+    if count.get("rebaselined"):
+        print("The baseline came from another extdiff version and was rebuilt; earlier changes were not checked.")
     for r in failed:
         print(f"extdiff: {clean(r['error'])}", file=sys.stderr)
     print(f"{len(results)} extensions: " + ", ".join(f"{n} {s}" for s, n in sorted(count.items())))
@@ -152,9 +157,15 @@ def build_parser():
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        # Extension names may not be representable in a legacy console encoding.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     args = build_parser().parse_args(argv)
     try:
         level, failed = args.run(args)
+    except KeyboardInterrupt:
+        return 130
     except (LoadError, OSError) as exc:
         print(f"extdiff: {clean(exc)}", file=sys.stderr)
         return EXIT_ERROR

@@ -74,7 +74,7 @@ Add `--all` to include minor changes, or `--json` for scripts.
 
 ## What it looks at
 
-- Code: running programs, network and sockets, `eval`, clipboard reads,
+- Code: running programs, terminal commands, network and sockets, `eval`, clipboard reads,
   references to credentials and secrets, obfuscation, invisible Unicode
 - Hosts and raw IP addresses
 - Native binaries and WebAssembly (recognised by content, not file name), and bundled scripts
@@ -91,6 +91,9 @@ downloading `ovsx:` arguments.
 - An extension that could already run programs can turn malicious without gaining
   any capability. A new host may be the only sign, or there may be none.
 - A new host may only be a link in a comment. Findings are prompts to look, not verdicts.
+- Code loaded from a file with an unusual extension (say, `data.bin`) is only scanned if
+  the manifest names that file.
+- Upgrading `extdiff` can rebuild the `scan` baseline, so run `extdiff scan` before upgrading.
 - `scan` runs after an update is installed. It detects; it does not block.
 
 ## Develop

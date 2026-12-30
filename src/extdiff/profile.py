@@ -11,7 +11,7 @@ import itertools
 import re
 
 # Bump whenever extraction changes: old saved profiles are then not comparable.
-SCHEMA = 1
+SCHEMA = 2
 
 JS_EXT = (".js", ".cjs", ".mjs", ".jsx", ".html", ".htm")
 SCRIPT_EXT = (".sh", ".bash", ".ps1", ".bat", ".cmd", ".vbs", ".py")
@@ -20,13 +20,25 @@ MAX_EVIDENCE = 5
 
 def _module(names):
     return re.compile(
-        r"""(?:\brequire\s*\(|\bimport\s*\(|\bfrom|\bimport)\s*["'`](?:node:)?(?:%s)["'`]""" % names
+        # Also matches bundler wrappers such as esbuild's __require("..."). The
+        # repeat is bounded so hostile input cannot cause quadratic matching.
+        r"""(?:require\w{0,20}\s*\(|\bimport\s*\(|\bfrom|\bimport)\s*["'`](?:node:)?(?:%s)["'`]""" % names
     )
 
 
 # id -> (severity when newly added, description, pattern)
 CAPABILITIES = {
-    "process": ("review", "can run other programs (child_process)", _module("child_process")),
+    "process": (
+        "review",
+        "can run other programs (child_process)",
+        # The name is distinctive enough to accept any call: minifiers rename require.
+        re.compile(_module("child_process").pattern + r"""|\(\s*["'`](?:node:)?child_process["'`]\s*\)"""),
+    ),
+    "terminal": (
+        "caution",
+        "can run commands through an editor terminal or task",
+        re.compile(r"\.\s*createTerminal\s*\(|\bnew\s+(?:[\w$]{1,50}\.){0,5}(?:Shell|Process)Execution\s*\("),
+    ),
     "decoded-eval": (
         "review",
         "executes code decoded at runtime",
@@ -61,14 +73,14 @@ CAPABILITIES = {
     "eval": (
         "caution",
         "evaluates code from strings (eval / new Function)",
-        re.compile(r"(?<![.\w$])eval\s*\(|\bnew\s+Function\s*\("),
+        re.compile(r"(?<![.\w$])eval\s*\(|\(\s*0\s*,\s*eval\s*\)|\bnew\s+Function\s*\("),
     ),
     "vm": ("caution", "runs code through Node's vm module", _module("vm")),
     "network": (
         "caution",
         "can make HTTP requests",
         re.compile(_module("https?|http2|axios|node-fetch|undici").pattern
-                   + r"|(?<![.\w$])fetch\s*\(|\bnew\s+XMLHttpRequest\b"),
+                   + r"|(?:(?<![.\w$])|\b(?:globalThis|window|self)\s*\.\s*)fetch\s*\(|\bnew\s+XMLHttpRequest\b"),
     ),
     "socket": (
         "caution",
@@ -89,6 +101,7 @@ REQUIRED = {
     "decoded-eval": ("atob", "unescape", "Buffer.from"),
     "obfuscated": ("_0x",),
     "credentials": (".ssh/", "id_rsa", "id_ed25519", ".aws/", ".git-credentials", ".gnupg", "Login Data", "nkbih"),
+    "terminal": ("createTerminal", "Execution"),
     "secret-env": ("_TOKEN", "_KEY", "_PAT"),
     "eval": ("eval", "Function"),
     "vm": ("vm\"", "vm'", "vm`"),
@@ -110,6 +123,11 @@ def _has_capability(cap, text):
 
 URL = re.compile(r"\b(?:https?|wss?)://(?:[^\s/@\"'`<>]{1,100}@)?([A-Za-z0-9.-]{3,253})", re.I)
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,24}|xn--[a-z0-9-]+)")
+# Stores add these to every package they publish, so they carry no information.
+STORE_UPDATE_URLS = {
+    "https://clients2.google.com/service/update2/crx",
+    "https://edge.microsoft.com/extensionwebstorebase/v1/crx",
+}
 # XML namespaces and documentation placeholders: identifiers, not endpoints.
 IGNORED_HOSTS = {"www.w3.org", "json-schema.org", "example.com", "www.example.com", "example.org"}
 ESCAPE = re.compile(r"\\x([2-7][0-9a-fA-F])|\\u00([2-7][0-9a-fA-F])|\\u\{0*([2-7][0-9a-fA-F])\}")
@@ -123,7 +141,9 @@ def _unescape(text):
         char = chr(int(match.group(1) or match.group(2) or match.group(3), 16))
         return char if SAFE_UNESCAPED.fullmatch(char) else match.group(0)
 
-    return ESCAPE.sub(repl, text) if "\\x" in text or "\\u" in text else text
+    if "\\x" in text or "\\u" in text:
+        text = ESCAPE.sub(repl, text)
+    return text.replace("\\/", "/")
 
 
 def binary_type(name, data):
@@ -199,8 +219,18 @@ def _chrome_manifest(m):
         "host_access": sorted(set(hosts + matches)),
         "externally_connectable": _strings(_dict(m.get("externally_connectable")).get("matches")),
         "csp": sorted(f"{k}: {v}" for k, v in csp.items()) if isinstance(csp, dict) else _strings(csp),
-        "update_url": _strings(m.get("update_url")),
+        "update_url": [u for u in _strings(m.get("update_url")) if u not in STORE_UPDATE_URLS],
     }
+
+
+def _localized_name(pkg, name):
+    """Resolve Chrome's __MSG_key__ names through the default locale."""
+    match = re.fullmatch(r"__MSG_([\w@]+)__", name)
+    messages = pkg.read_json(f"_locales/{pkg.manifest.get('default_locale')}/messages.json") if match else {}
+    for key, entry in messages.items():
+        if key.lower() == match.group(1).lower():
+            return str(_dict(entry).get("message") or name)
+    return name
 
 
 def _entry_points(kind, m):
@@ -222,8 +252,11 @@ def build(pkg):
     m = pkg.manifest
     vscode = pkg.kind == "vscode"
     name = str(m.get("name", "unknown"))
+    if not vscode:
+        name = _localized_name(pkg, name)
     entry_points = _entry_points(pkg.kind, m)
     capabilities, hosts, binaries, scripts, unscanned = {}, {}, {}, {}, []
+    has_js = False
     code_hash = hashlib.sha256()
 
     def note(table, key, path):
@@ -243,6 +276,7 @@ def build(pkg):
             code_hash.update(f"{path}\0{digest}\n".encode("utf-8", "surrogateescape"))
             text = data.decode("utf-8", errors="replace")
             if is_js:
+                has_js = True
                 text = _unescape(text)
                 for cap in CAPABILITIES:
                     if _has_capability(cap, text):
@@ -259,7 +293,8 @@ def build(pkg):
         "kind": pkg.kind,
         "id": f"{m.get('publisher', 'unknown')}.{name}".lower() if vscode else name,
         "version": str(m.get("version", "?")),
-        "has_code": bool(entry_points),
+        # Browser extensions can also run code from popups, options pages and so on.
+        "has_code": bool(entry_points) if vscode else has_js,
         "manifest": _vscode_manifest(m) if vscode else _chrome_manifest(m),
         "capabilities": capabilities,
         "hosts": hosts,
